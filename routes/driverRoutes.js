@@ -1,18 +1,23 @@
 const express = require("express");
 const router = express.Router();
+
 const Driver = require("../models/Driver");
+const bcrypt = require("bcryptjs");
+
 const upload = require("../middleware/upload");
 const cloudinary = require("../config/cloudinary");
 const streamifier = require("streamifier");
 
 /**
- * ✅ Upload driver profile image
+ * Upload driver profile image
  * POST /api/drivers/upload
  */
 router.post("/upload", upload.single("image"), async (req, res) => {
   try {
     if (!req.file) {
-      return res.status(400).json({ message: "No image uploaded" });
+      return res.status(400).json({
+        message: "No image uploaded",
+      });
     }
 
     const uploadStream = cloudinary.uploader.upload_stream(
@@ -20,52 +25,59 @@ router.post("/upload", upload.single("image"), async (req, res) => {
       (error, result) => {
         if (error) {
           console.error("Cloudinary error:", error);
+
           return res.status(500).json({
             message: "Cloudinary upload failed",
-            error: error.message || error,
           });
         }
 
-        return res.json({ imageUrl: result.secure_url });
+        return res.json({
+          imageUrl: result.secure_url,
+        });
       },
     );
 
     streamifier.createReadStream(req.file.buffer).pipe(uploadStream);
-  } catch (err) {
-    return res.status(500).json({ message: "Upload failed" });
+  } catch (error) {
+    console.error("Upload error:", error);
+
+    return res.status(500).json({
+      message: "Upload failed",
+    });
   }
 });
 
 /**
- * ✅ Test route
+ * Test registration API
  * GET /api/drivers/register
- * (This is just to check API working. Your real register is POST.)
  */
 router.get("/register", (req, res) => {
   res.send("Driver registration API is working");
 });
 
 /**
- * ✅ Public – show only approved drivers
+ * Get approved drivers
  * GET /api/drivers
  */
 router.get("/", async (req, res) => {
   try {
-    // ✅ Correct: sort should be on the mongoose query, not on array
     const drivers = await Driver.find({
       status: "approved",
-      isDeleted: { $ne: true }, // works even if old docs don't have isDeleted
+      isDeleted: { $ne: true },
     }).sort({ createdAt: -1 });
 
     return res.json(drivers);
   } catch (error) {
-    console.error("Fetch approved drivers error:", error);
-    return res.status(500).json({ message: "Server error" });
+    console.error("Fetch drivers error:", error);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 });
 
 /**
- * ✅ Driver self registration
+ * Driver registration
  * POST /api/drivers/register
  */
 router.post("/register", async (req, res) => {
@@ -73,6 +85,7 @@ router.post("/register", async (req, res) => {
     const {
       name,
       mobile,
+      password,
       email,
       vehicleNumber,
       imageUrl,
@@ -80,15 +93,37 @@ router.post("/register", async (req, res) => {
       vehicleCategory,
     } = req.body;
 
-    if (!name || !mobile || !vehicleNumber) {
+    // Required field validation
+    if (!name || !mobile || !password || !vehicleNumber) {
       return res.status(400).json({
-        message: "Name, Mobile and Vehicle Number are required",
+        message: "Name, Mobile, Password and Vehicle Number are required",
       });
     }
 
+    // Password length validation
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({
+        message: "Password must contain at least 8 characters",
+      });
+    }
+
+    // Check whether mobile number already exists
+    const existingDriver = await Driver.findOne({ mobile });
+
+    if (existingDriver) {
+      return res.status(409).json({
+        message: "This mobile number is already registered",
+      });
+    }
+
+    // Hash password
+    const hashedPassword = await bcrypt.hash(password, 12);
+
+    // Create new driver
     const newDriver = new Driver({
       name,
       mobile,
+      password: hashedPassword,
       email,
       vehicleNumber,
       imageUrl,
@@ -102,82 +137,156 @@ router.post("/register", async (req, res) => {
 
     return res.status(201).json({
       message: "Registration successful. Waiting for admin approval.",
-      driver: newDriver,
+      driver: {
+        _id: newDriver._id,
+        name: newDriver.name,
+        mobile: newDriver.mobile,
+        vehicleNumber: newDriver.vehicleNumber,
+        status: newDriver.status,
+      },
     });
   } catch (error) {
-    console.error(error);
-    return res.status(500).json({ message: "Server error" });
+    console.error("Registration error:", error);
+
+    if (error.code === 11000) {
+      return res.status(409).json({
+        message: "This mobile number is already registered",
+      });
+    }
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 });
 
 /**
- * ✅ Driver login
+ * Driver login
+ * POST /api/drivers/login
+ *
+ * Temporary: We will implement password verification
+ * and JWT authentication in the next step.
+ */
+
+/**
+ * Driver login
  * POST /api/drivers/login
  */
 router.post("/login", async (req, res) => {
   try {
-    const { mobile } = req.body;
+    const { mobile, password } = req.body;
 
-    if (!mobile) {
-      return res.status(400).json({ message: "Mobile is required" });
+    if (!mobile || !password) {
+      return res.status(400).json({
+        message: "Mobile number and password are required",
+      });
     }
 
-    const driver = await Driver.findOne({ mobile });
+    // Password is excluded by default in the Driver model.
+    // Explicitly request it for verification.
+    const driver = await Driver.findOne({ mobile }).select("+password");
 
-    if (!driver) {
-      return res.status(404).json({ message: "Driver not found" });
+    if (!driver || driver.isDeleted === true) {
+      return res.status(401).json({
+        message: "Invalid mobile number or password",
+      });
     }
 
+    // Check password
+    const isPasswordValid = await bcrypt.compare(password, driver.password);
+
+    if (!isPasswordValid) {
+      return res.status(401).json({
+        message: "Invalid mobile number or password",
+      });
+    }
+
+    // Check admin approval
     if (driver.status !== "approved") {
-      return res.status(403).json({ message: "Driver not approved yet" });
+      return res.status(403).json({
+        message: "Your account is waiting for admin approval",
+      });
     }
 
-    if (driver.isDeleted === true) {
-      return res.status(403).json({ message: "Driver profile is deleted" });
-    }
+    // Create JWT token
+    const token = require("jsonwebtoken").sign(
+      {
+        driverId: driver._id,
+        role: "driver",
+      },
+      process.env.JWT_SECRET,
+      {
+        expiresIn: "7d",
+      },
+    );
 
     return res.json({
       message: "Login successful",
-      driverId: driver._id,
-      driver,
+      token,
+      driver: {
+        _id: driver._id,
+        name: driver.name,
+        mobile: driver.mobile,
+        email: driver.email,
+        vehicleNumber: driver.vehicleNumber,
+        vehicleCategory: driver.vehicleCategory,
+        imageUrl: driver.imageUrl,
+        upiId: driver.upiId,
+      },
     });
   } catch (error) {
-    return res.status(500).json({ message: "Server error" });
+    console.error("Login error:", error);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 });
 
 /**
- * ✅ Get single driver profile
+ * Get single driver profile
  * GET /api/drivers/:id
  */
 router.get("/:id", async (req, res) => {
   try {
     const driver = await Driver.findById(req.params.id);
 
-    if (!driver) {
-      return res.status(404).json({ message: "Driver not found" });
+    if (!driver || driver.isDeleted === true) {
+      return res.status(404).json({
+        message: "Driver not found",
+      });
     }
 
     return res.json(driver);
   } catch (error) {
-    return res.status(500).json({ message: "Server error" });
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 });
 
 /**
- * ✅ Update driver profile
+ * Update driver profile
  * PUT /api/drivers/:id
  */
 router.put("/:id", async (req, res) => {
   try {
+    // Prevent password and sensitive status changes through this route.
+    const { password, status, isDeleted, deletedAt, ...updateData } = req.body;
+
     const updatedDriver = await Driver.findByIdAndUpdate(
       req.params.id,
-      req.body,
-      { new: true }, // ✅ removed extra comma
-    );
+      updateData,
+      {
+        new: true,
+        runValidators: true,
+      },
+    ).select("-password");
 
-    if (!updatedDriver) {
-      return res.status(404).json({ message: "Driver not found" });
+    if (!updatedDriver || updatedDriver.isDeleted === true) {
+      return res.status(404).json({
+        message: "Driver not found",
+      });
     }
 
     return res.json({
@@ -185,7 +294,11 @@ router.put("/:id", async (req, res) => {
       driver: updatedDriver,
     });
   } catch (error) {
-    return res.status(500).json({ message: "Server error" });
+    console.error("Update profile error:", error);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 });
 
