@@ -3,16 +3,25 @@ const router = express.Router();
 
 const Driver = require("../models/Driver");
 const bcrypt = require("bcryptjs");
+const authenticateDriver = require("../middleware/auth");
 
 const upload = require("../middleware/upload");
 const cloudinary = require("../config/cloudinary");
 const streamifier = require("streamifier");
+const rateLimit = require("express-rate-limit");
 
-/**
- * Upload driver profile image
- * POST /api/drivers/upload
- */
-router.post("/upload", upload.single("image"), async (req, res) => {
+// Limit image uploads to 5 attempts per 15 minutes per IP
+const uploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: {
+    message: "Too many upload attempts. Please try again after 15 minutes.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+// Validate the actual image file content
+const validateImageContent = async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -20,32 +29,73 @@ router.post("/upload", upload.single("image"), async (req, res) => {
       });
     }
 
-    const uploadStream = cloudinary.uploader.upload_stream(
-      { folder: "auto-union-drivers" },
-      (error, result) => {
-        if (error) {
-          console.error("Cloudinary error:", error);
+    const { fileTypeFromBuffer } = await import("file-type");
 
-          return res.status(500).json({
-            message: "Cloudinary upload failed",
-          });
-        }
+    const detectedType = await fileTypeFromBuffer(req.file.buffer);
 
-        return res.json({
-          imageUrl: result.secure_url,
-        });
-      },
-    );
+    const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
 
-    streamifier.createReadStream(req.file.buffer).pipe(uploadStream);
+    if (!detectedType || !allowedTypes.includes(detectedType.mime)) {
+      return res.status(400).json({
+        message:
+          "Invalid image content. Upload a genuine JPG, PNG or WEBP image.",
+      });
+    }
+
+    next();
   } catch (error) {
-    console.error("Upload error:", error);
+    console.error("Image validation error:", error);
 
     return res.status(500).json({
-      message: "Upload failed",
+      message: "Image validation failed",
     });
   }
-});
+};
+
+/**
+ * Upload driver profile image
+ * POST /api/drivers/upload
+ */
+router.post(
+  "/upload",
+  uploadLimiter,
+  upload.single("image"),
+  validateImageContent,
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          message: "No image uploaded",
+        });
+      }
+
+      const uploadStream = cloudinary.uploader.upload_stream(
+        { folder: "auto-union-drivers" },
+        (error, result) => {
+          if (error) {
+            console.error("Cloudinary error:", error);
+
+            return res.status(500).json({
+              message: "Cloudinary upload failed",
+            });
+          }
+
+          return res.json({
+            imageUrl: result.secure_url,
+          });
+        },
+      );
+
+      streamifier.createReadStream(req.file.buffer).pipe(uploadStream);
+    } catch (error) {
+      console.error("Upload error:", error);
+
+      return res.status(500).json({
+        message: "Upload failed",
+      });
+    }
+  },
+);
 
 /**
  * Test registration API
@@ -59,16 +109,37 @@ router.get("/register", (req, res) => {
  * Get approved drivers
  * GET /api/drivers
  */
-router.get("/", async (req, res) => {
-  try {
-    const drivers = await Driver.find({
-      status: "approved",
-      isDeleted: { $ne: true },
-    }).sort({ createdAt: -1 });
 
-    return res.json(drivers);
+router.get("/:id", authenticateDriver, async (req, res) => {
+  try {
+    // A driver can access only their own profile
+    if (req.params.id !== req.driver._id.toString()) {
+      return res.status(403).json({
+        message: "You are not allowed to access another driver's profile.",
+      });
+    }
+
+    const driver = await Driver.findById(req.driver._id);
+
+    if (!driver || driver.isDeleted === true) {
+      return res.status(404).json({
+        message: "Driver not found",
+      });
+    }
+
+    return res.json({
+      _id: driver._id,
+      name: driver.name,
+      mobile: driver.mobile,
+      email: driver.email,
+      vehicleNumber: driver.vehicleNumber,
+      vehicleCategory: driver.vehicleCategory,
+      imageUrl: driver.imageUrl,
+      upiId: driver.upiId,
+      status: driver.status,
+    });
   } catch (error) {
-    console.error("Fetch drivers error:", error);
+    console.error("Get profile error:", error);
 
     return res.status(500).json({
       message: "Server error",
@@ -163,14 +234,6 @@ router.post("/register", async (req, res) => {
 /**
  * Driver login
  * POST /api/drivers/login
- *
- * Temporary: We will implement password verification
- * and JWT authentication in the next step.
- */
-
-/**
- * Driver login
- * POST /api/drivers/login
  */
 router.post("/login", async (req, res) => {
   try {
@@ -247,35 +310,41 @@ router.post("/login", async (req, res) => {
  * Get single driver profile
  * GET /api/drivers/:id
  */
-router.get("/:id", async (req, res) => {
-  try {
-    const driver = await Driver.findById(req.params.id);
-
-    if (!driver || driver.isDeleted === true) {
-      return res.status(404).json({
-        message: "Driver not found",
-      });
-    }
-
-    return res.json(driver);
-  } catch (error) {
-    return res.status(500).json({
-      message: "Server error",
-    });
-  }
-});
 
 /**
  * Update driver profile
  * PUT /api/drivers/:id
  */
-router.put("/:id", async (req, res) => {
+
+router.put("/:id", authenticateDriver, async (req, res) => {
   try {
-    // Prevent password and sensitive status changes through this route.
-    const { password, status, isDeleted, deletedAt, ...updateData } = req.body;
+    // A driver can update only their own profile
+    if (req.params.id !== req.driver._id.toString()) {
+      return res.status(403).json({
+        message: "You are not allowed to update another driver's profile.",
+      });
+    }
+
+    // Only allow these profile fields to be updated
+    const allowedFields = [
+      "name",
+      "email",
+      "vehicleNumber",
+      "vehicleCategory",
+      "imageUrl",
+      "upiId",
+    ];
+
+    const updateData = {};
+
+    allowedFields.forEach((field) => {
+      if (req.body[field] !== undefined) {
+        updateData[field] = req.body[field];
+      }
+    });
 
     const updatedDriver = await Driver.findByIdAndUpdate(
-      req.params.id,
+      req.driver._id,
       updateData,
       {
         new: true,
