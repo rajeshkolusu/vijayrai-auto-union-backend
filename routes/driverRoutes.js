@@ -20,7 +20,8 @@ const uploadLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
-// Validate the actual image file content
+
+// Validate actual image file content
 const validateImageContent = async (req, res, next) => {
   try {
     if (!req.file) {
@@ -106,10 +107,32 @@ router.get("/register", (req, res) => {
 });
 
 /**
- * Get approved drivers
+ * Get all approved drivers
  * GET /api/drivers
  */
+router.get("/", async (req, res) => {
+  try {
+    const drivers = await Driver.find({
+      status: "approved",
+      isDeleted: { $ne: true },
+    })
+      .select("name mobile vehicleNumber vehicleCategory imageUrl upiId")
+      .sort({ createdAt: -1 });
 
+    return res.json(drivers);
+  } catch (error) {
+    console.error("Get drivers error:", error);
+
+    return res.status(500).json({
+      message: "Failed to fetch drivers",
+    });
+  }
+});
+
+/**
+ * Get individual driver profile
+ * GET /api/drivers/:id
+ */
 router.get("/:id", authenticateDriver, async (req, res) => {
   try {
     // A driver can access only their own profile
@@ -245,8 +268,7 @@ router.post("/login", async (req, res) => {
       });
     }
 
-    // Password is excluded by default in the Driver model.
-    // Explicitly request it for verification.
+    // Explicitly request password for verification
     const driver = await Driver.findOne({ mobile }).select("+password");
 
     if (!driver || driver.isDeleted === true) {
@@ -307,15 +329,9 @@ router.post("/login", async (req, res) => {
 });
 
 /**
- * Get single driver profile
- * GET /api/drivers/:id
- */
-
-/**
  * Update driver profile
  * PUT /api/drivers/:id
  */
-
 router.put("/:id", authenticateDriver, async (req, res) => {
   try {
     // A driver can update only their own profile
